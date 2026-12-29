@@ -49,6 +49,7 @@ struct Slot {
   int32_t id{0};
   Kind kind{HTTP};
   bool started{false}, responded{false}, reset{false}, deferred{false};
+  bool upgraded{false}, finished{false};  // an open WebSocket; all of the response is sent
   uint64_t progress_ms{0};
 };
 
@@ -311,10 +312,15 @@ struct Tunnel::Impl {
   static int on_data_chunk(nghttp2_session *, uint8_t, int32_t id, const uint8_t *data, size_t len, void *u) {
     Impl *t = self(u);
     Slot *s = t->find(id);
+    // Only WebSocket data has to wait for the local side; everything else is dealt with right here.
+    if (!s || s->reset || !s->upgraded) nghttp2_session_consume(t->h2, id, len);
     if (!s || s->reset || !s->started) return 0;
     for (size_t off = 0; off < len && !s->reset;) {
       size_t n = len - off < CHUNK ? len - off : CHUNK;
-      if (!t->stream_data(s, {data + off, n}, false)) break;
+      if (!t->stream_data(s, {data + off, n}, false)) {
+        if (s->upgraded) nghttp2_session_consume(t->h2, id, len - off);
+        break;
+      }
       off += n;
     }
     s->progress_ms = now_ms();
@@ -375,18 +381,20 @@ struct Tunnel::Impl {
       return NGHTTP2_ERR_DEFERRED;
     }
     if (eof) *flags |= NGHTTP2_DATA_FLAG_EOF;
+    s->finished = eof;
     s->progress_ms = now_ms();
     return (nghttp2_ssize) n;
   }
 
   // A complete request header block has arrived on stream `s`.
   void start_stream(Slot *s, bool end) {
-    Request req{s->id, block, block_count, end};
+    Request req{s->id, block, block_count, end, false};
     Bytes upgrade = req.get("cf-cloudflared-proxy-connection-upgrade");
     ESP_LOGD(TAG, "Stream %d: %.*s", (int) s->id, (int) (upgrade.len ? upgrade.len : 4), upgrade.len ? (const char *) upgrade.ptr : "http");
     if (is(upgrade, "control-stream")) s->kind = CONTROL;
     else if (is(upgrade, "update-configuration")) s->kind = CONFIG;
-    else if (upgrade.len) return rst(s->id, NGHTTP2_REFUSED_STREAM);  // websocket and friends are not proxied
+    else if (is(upgrade, "websocket")) req.websocket = true;
+    else if (upgrade.len) return rst(s->id, NGHTTP2_REFUSED_STREAM);
     unsigned active = 0;
     for (auto &o : slots)
       if (o.id && o.started && !o.reset && o.kind == s->kind) active++;
@@ -455,6 +463,7 @@ struct Tunnel::Impl {
       return false;
     }
     nghttp2_option_set_no_closed_streams(option, 1);
+    nghttp2_option_set_no_auto_window_update(option, 1);  // see on_data_chunk()
     nghttp2_option_set_max_reserved_remote_streams(option, 0);
     nghttp2_option_set_max_send_header_block_length(option, HEADER_BYTES);
     nghttp2_option_set_max_settings(option, 16);
@@ -469,8 +478,9 @@ struct Tunnel::Impl {
     if (rc) return false;
     // cloudflared advertises unlimited concurrency; we refuse excess streams ourselves.
     nghttp2_settings_entry settings[] = {{NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, UINT32_MAX},
+                                         {NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, STREAM_WINDOW},
                                          {NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE, HEADER_BYTES}};
-    return nghttp2_submit_settings(h2, NGHTTP2_FLAG_NONE, settings, 2) == 0;
+    return nghttp2_submit_settings(h2, NGHTTP2_FLAG_NONE, settings, 3) == 0;
   }
 
   void close_all() {
@@ -531,11 +541,12 @@ struct Tunnel::Impl {
   // One pass of I/O. False ends the connection (fail_reason says why).
   bool pump() {
     uint8_t in[CHUNK];
-    bool want_write = false;
+    bool want_write = false, more = true;  // more: input may be waiting inside the TLS layer
     for (int i = 0; i < 8 && !write_stalled_ms; i++) {
       ssize_t n = esp_tls_conn_read(tls, in, sizeof in);
       if (n == ESP_TLS_ERR_SSL_WANT_READ || n == ESP_TLS_ERR_SSL_WANT_WRITE) {
         want_write = n == ESP_TLS_ERR_SSL_WANT_WRITE;
+        more = false;
         break;
       }
       if (n <= 0) return fail("Edge closed the connection");
@@ -545,10 +556,16 @@ struct Tunnel::Impl {
     }
     if (fault) return false;
     uint64_t now = now_ms();
-    for (auto &s : slots)  // stuck request/response streams (control stays open indefinitely)
-      if (s.id && !s.reset && s.kind != CONTROL && now - s.progress_ms > STREAM_IDLE_MS && !(s.kind == CONFIG && !s.started))
+    for (auto &s : slots) {
+      // The response is complete: what the client still has to say doesn't matter, don't let it hold the slot.
+      if (s.kind == HTTP && s.finished && nghttp2_session_get_stream_remote_close(h2, s.id) == 0)
+        rst(s.id, NGHTTP2_NO_ERROR);
+      // stuck request/response streams (control stays open indefinitely, and an open WebSocket may be quiet)
+      if (s.id && !s.reset && s.kind != CONTROL && !s.upgraded && now - s.progress_ms > STREAM_IDLE_MS &&
+          !(s.kind == CONFIG && !s.started))
         rst(s.id, NGHTTP2_CANCEL);
-    bool busy = cfg.backend->poll();
+    }
+    cfg.backend->poll();
     if (now - last_rx_ms > DEAD_AFTER_MS) return fail("Edge stopped responding");
     if (now - last_rx_ms > PING_AFTER_MS && now - last_ping_ms > PING_AFTER_MS) {
       nghttp2_submit_ping(h2, NGHTTP2_FLAG_NONE, nullptr);
@@ -587,8 +604,9 @@ struct Tunnel::Impl {
       FD_ZERO(&wr);
       FD_SET(fd, &rd);
       if (pending_len || want_write || nghttp2_session_want_write(h2)) FD_SET(fd, &wr);
-      timeval tv = {0, busy ? 5000 : 100000};
-      select(fd + 1, &rd, &wr, nullptr, &tv);
+      int max = cfg.backend->wait_for(&rd, &wr);
+      timeval tv = {0, more && !write_stalled_ms ? 0 : 100000};
+      select((max > fd ? max : fd) + 1, &rd, &wr, nullptr, &tv);
     }
     return true;
   }
@@ -679,6 +697,8 @@ void Tunnel::stop() {
 
 bool Tunnel::respond(int32_t stream, unsigned status, const Header *headers, size_t count, bool from_origin) {
   Impl *t = impl_;
+  bool upgrade = status == 101;
+  if (upgrade) status = 200;  // HTTP/2 has no 101; the edge turns this back into one
   if (!t || !t->h2 || status < 200 || status > 599) return false;
   // Response headers travel serialized in one header so HTTP/1 values bypass HTTP/2 validation; the edge
   // rebuilds them. Control-plane names are dropped, content-length is also sent as a real header.
@@ -713,11 +733,16 @@ bool Tunnel::respond(int32_t stream, unsigned status, const Header *headers, siz
   provider.read_callback = Impl::read_cb;
   if (nghttp2_submit_response2(t->h2, stream, nva, k, &provider)) return false;
   s->responded = true;
+  s->upgraded = upgrade;
   return true;
 }
 
 void Tunnel::resume(int32_t stream) {
   if (impl_ && impl_->h2) impl_->resume_slot(stream);
+}
+
+void Tunnel::consume(int32_t stream, size_t n) {
+  if (n && impl_ && impl_->h2) nghttp2_session_consume(impl_->h2, stream, n);
 }
 
 void Tunnel::reset(int32_t stream, uint32_t code) {

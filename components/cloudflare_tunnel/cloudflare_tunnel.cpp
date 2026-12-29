@@ -30,6 +30,8 @@ struct Stream {
   bool head{false}, responded{false};  // responded: the client has seen a response head
   // proxy only
   bool proxy{false}, connected{false}, up_done{false}, chunked{false};
+  // WebSocket: asked for one; the local server agreed, and now bytes pass both ways; the client has finished
+  bool websocket{false}, upgraded{false}, client_done{false};
   int fd{-1};
   uint8_t *out{nullptr}, *in{nullptr}, *body{nullptr};
   size_t out_len{0}, out_sent{0}, in_len{0}, body_len{0}, body_pos{0}, ch_left{0};
@@ -73,6 +75,8 @@ static void fail(Stream *s) {
   if (s->fd >= 0) close(s->fd);
   s->fd = -1;
   s->proxy = false;
+  if (s->upgraded) tunnel->consume(s->id, s->out_len - s->out_sent);
+  s->upgraded = false;
   if (s->responded) {
     tunnel->reset(s->id, 2);
   } else {
@@ -85,6 +89,7 @@ static bool flush(Stream *s) {
     ssize_t n = send(s->fd, s->out + s->out_sent, s->out_len - s->out_sent, 0);
     if (n > 0) {
       s->out_sent += n;
+      if (s->upgraded) tunnel->consume(s->id, n);
     } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
       break;
     } else {
@@ -109,7 +114,7 @@ static bool hop_by_hop(Bytes n) {
 }
 
 // Build "METHOD path HTTP/1.1" plus the forwarded headers into s->out and start the loopback connect.
-// Request bodies are not forwarded: only GET and HEAD are proxied (what the web_server UI needs).
+// Request bodies are not forwarded: only GET and HEAD are proxied (what the web_server UI needs), and WebSockets.
 static void start_proxy(Stream *s, const cft::Request &r, Bytes method, Bytes path, uint16_t port) {
   Bytes auth = r.get(":authority");
   if (!path.len || bad_token(path, false)) return respond(s, 400, "text/plain", BAD_REQUEST, sizeof(BAD_REQUEST) - 1);
@@ -135,19 +140,24 @@ static void start_proxy(Stream *s, const cft::Request &r, Bytes method, Bytes pa
   lit("\r\n");
   for (size_t i = 0; i < r.count; i++) {
     Bytes name = r.headers[i].name, value = r.headers[i].value;
-    if (!name.len || name.ptr[0] == ':' || hop_by_hop(name) || bad_token(name, false) || bad_token(value, true))
+    if (!name.len || name.ptr[0] == ':' || hop_by_hop(name) || bad_token(name, false) || bad_token(value, true) ||
+        (s->websocket && (eq(name, "sec-websocket-version") || eq(name, "cf-cloudflared-proxy-connection-upgrade"))))
       continue;
     add(name.ptr, name.len);
     lit(": ");
     add(value.ptr, value.len);
     lit("\r\n");
   }
-  lit("Connection: close\r\n\r\n");
+  // The edge leaves these out of its request; cloudflared adds the same ones.
+  lit(s->websocket ? "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                   : "Connection: close\r\n\r\n");
   if (!ok) return respond(s, 431, "text/plain", TOO_LARGE, sizeof(TOO_LARGE) - 1);
   s->out_len = n;
   s->fd = socket(AF_INET, SOCK_STREAM, 0);
   if (s->fd < 0) return respond(s, 503, "text/plain", BAD_GATEWAY, sizeof(BAD_GATEWAY) - 1);
   fcntl(s->fd, F_SETFL, fcntl(s->fd, F_GETFL, 0) | O_NONBLOCK);
+  int one = 1;
+  setsockopt(s->fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
   sockaddr_in addr = {};
   addr.sin_family = AF_INET;
   addr.sin_port = htons(port);
@@ -226,7 +236,8 @@ static void handle_head(Stream *s, size_t end) {
   uint8_t *p = s->in;
   if (end < 12 || memcmp(p, "HTTP/1.", 7) || p[8] != ' ') return fail(s);
   unsigned status = (p[9] - '0') * 100 + (p[10] - '0') * 10 + (p[11] - '0');
-  if (status < 200 || status > 599) return fail(s);
+  bool upgrade = s->websocket && status == 101;
+  if ((status < 200 && !upgrade) || status > 599) return fail(s);
   Header headers[HDR_MAX];
   size_t count = 0, i = 0;
   while (i < end && p[i] != '\n') i++;
@@ -251,8 +262,16 @@ static void handle_head(Stream *s, size_t end) {
       tmp[value.len] = 0;
       s->remaining = atoll(tmp);
     }
-    if (!hop_by_hop(name) && count < HDR_MAX) headers[count++] = {name, value};
+    if ((!hop_by_hop(name) || (upgrade && (eq(name, "connection") || eq(name, "upgrade")))) && count < HDR_MAX)
+      headers[count++] = {name, value};
     i = eol + 2;
+  }
+  if (upgrade) {  // the request is sent; `out` now carries the client's bytes
+    uint8_t *out = s->out_len ? nullptr : (uint8_t *) realloc(s->out, cft::STREAM_WINDOW);
+    if (!out) return fail(s);
+    s->out = out;
+    s->remaining = -1;
+    s->chunked = false;
   }
   if (s->head || status == 204 || status == 304) {
     s->remaining = 0;
@@ -266,6 +285,7 @@ static void handle_head(Stream *s, size_t end) {
   memcpy(s->body, p + end + 4, extra);  // extra <= HEAD_MAX <= BODY_MAX
   s->responded = true;
   if (!tunnel->respond(s->id, status, headers, count, true)) return fail(s);
+  s->upgraded = upgrade;
   free(s->in);
   s->in = nullptr;
   if (extra && !s->up_done && !ingest(s, extra)) fail(s);
@@ -283,7 +303,12 @@ static void step(Stream *s) {
     if (getsockopt(s->fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0 || err) return fail(s);
     s->connected = true;
   }
-  if (!flush(s)) return fail(s);
+  if (!flush(s)) {
+    if (!s->upgraded) return fail(s);
+    // The local server has closed: drop what it won't read, but pass on what it sent before (its close frame).
+    tunnel->consume(s->id, s->out_len - s->out_sent);
+    s->out_len = s->out_sent = 0;
+  }
   if (!s->body) {  // still waiting for the upstream response head
     if (!s->in) s->in = (uint8_t *) malloc(HEAD_MAX);
     if (!s->in) return fail(s);
@@ -300,6 +325,7 @@ static void step(Stream *s) {
     if (s->in_len == HEAD_MAX) fail(s);  // head larger than the buffer
     return;
   }
+  if (s->upgraded && s->client_done && !s->out_len) s->up_done = true;  // the client has left, and nothing is pending
   if (s->body_pos == s->body_len && !s->up_done) {  // body drained: read more
     s->body_pos = s->body_len = 0;
     size_t room = BODY_MAX;
@@ -311,21 +337,28 @@ static void step(Stream *s) {
       if (s->chunked || s->remaining > 0) return fail(s);  // truncated
       s->up_done = true;
     } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
-      return fail(s);
+      if (!s->upgraded) return fail(s);
+      s->up_done = true;
     }
   }
   if (s->body_len > s->body_pos || s->up_done) tunnel->resume(s->id);
 }
 
-static bool poll_streams() {
-  bool busy = false;
+static void poll_streams() {
+  for (auto &s : streams)
+    if (s.id && s.proxy) step(&s);
+}
+
+// What step() can't go on without. Everything else waits for the edge's socket.
+static int wait_streams(fd_set *readable, fd_set *writable) {
+  int max = -1;
   for (auto &s : streams) {
-    if (s.id && s.proxy) {
-      busy = true;
-      step(&s);
-    }
+    if (!s.id || !s.proxy) continue;
+    if (!s.connected || s.out_sent < s.out_len) FD_SET(s.fd, writable);
+    if (s.connected && s.body_pos == s.body_len && !s.up_done) FD_SET(s.fd, readable);
+    if (s.fd > max) max = s.fd;
   }
-  return busy;
+  return max;
 }
 
 bool CloudflareTunnel::request(const cft::Request &r) {
@@ -340,10 +373,12 @@ bool CloudflareTunnel::request(const cft::Request &r) {
   s->id = r.stream;
   Bytes method = r.get(":method"), path = r.get(":path");
   s->head = eq(method, "HEAD");
+  s->websocket = r.websocket;
   if (!eq(method, "GET") && !s->head) return respond(s, 405, "text/plain", NO_METHOD, sizeof(NO_METHOD) - 1), true;
   size_t n = 0;
   while (n < path.len && path.ptr[n] != '?') n++;  // pages ignore the query string
-  if (const Page *page = this->find_page((const char *) path.ptr, n))
+  const Page *page = r.websocket ? nullptr : this->find_page((const char *) path.ptr, n);
+  if (page)
     respond(s, 200, page->content_type.c_str(), page->content.data(), page->content.size());
   else if (this->upstream_port_)
     start_proxy(s, r, method, path, this->upstream_port_);
@@ -352,7 +387,26 @@ bool CloudflareTunnel::request(const cft::Request &r) {
   return true;
 }
 
-bool CloudflareTunnel::data(int32_t, Bytes, bool) { return true; }  // request bodies are discarded
+bool CloudflareTunnel::data(int32_t id, Bytes chunk, bool end) {
+  Stream *s = find(id);
+  if (!s || !s->websocket) return true;  // request bodies are discarded
+  if (end) s->client_done = true;
+  if (!chunk.len) return true;
+  if (!s->upgraded) return false;  // a client has to wait for the answer
+  if (s->up_done) {
+    tunnel->consume(id, chunk.len);
+    return true;
+  }
+  if (chunk.len > cft::STREAM_WINDOW - s->out_len) {
+    memmove(s->out, s->out + s->out_sent, s->out_len - s->out_sent);
+    s->out_len -= s->out_sent;
+    s->out_sent = 0;
+    if (chunk.len > cft::STREAM_WINDOW - s->out_len) return false;  // more than the window allows
+  }
+  memcpy(s->out + s->out_len, chunk.ptr, chunk.len);
+  s->out_len += chunk.len;
+  return true;
+}
 
 cft::Backend::ReadResult CloudflareTunnel::read(int32_t id, uint8_t *out, size_t capacity, size_t *written, bool *eof) {
   Stream *s = find(id);
@@ -380,12 +434,16 @@ cft::Backend::ReadResult CloudflareTunnel::read(int32_t id, uint8_t *out, size_t
 
 void CloudflareTunnel::closed(int32_t id) {
   Stream *s = find(id);
-  if (s) release(s);
+  if (!s) return;
+  // What the local side never took still counts against the window of the whole connection.
+  if (s->upgraded) tunnel->consume(id, s->out_len - s->out_sent);
+  release(s);
 }
 
 bool CloudflareTunnel::network_ready() { return network::is_connected(); }
 bool CloudflareTunnel::time_valid() { return time(nullptr) > 1704067200; }  // SNTP has synced
-bool CloudflareTunnel::poll() { return poll_streams(); }
+void CloudflareTunnel::poll() { poll_streams(); }
+int CloudflareTunnel::wait_for(fd_set *readable, fd_set *writable) { return wait_streams(readable, writable); }
 
 size_t CloudflareTunnel::local_ip(uint8_t out[16]) {
   // IPv4 if there is one, else a global IPv6 address, else a link-local one.

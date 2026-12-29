@@ -39,7 +39,8 @@ class CloudflareTunnel : public Component, public cft::Backend {
   bool data(int32_t stream, cft::Bytes chunk, bool end) override;
   ReadResult read(int32_t stream, uint8_t *buf, size_t cap, size_t *n, bool *eof) override;
   void closed(int32_t stream) override;
-  bool poll() override;
+  void poll() override;
+  int wait_for(fd_set *readable, fd_set *writable) override;
 
  protected:
   std::string token_, hostname_;

@@ -8,8 +8,8 @@ external_components:
 cloudflare_tunnel:
   token: !secret cf_tunnel_token   # the base64 token from the Zero Trust dashboard
   hostname: device.example.com     # must match the tunnel's public hostname (service http://localhost:80)
-  application_streams: 4           # 2 or 4
-  upstream_port: 80                # GET/HEAD not matching a page are proxied to 127.0.0.1:<port> (web_server); 0 disables
+  application_streams: 4           # 2 or 4; each open WebSocket takes one
+  upstream_port: 80                # GET/HEAD not matching a page, and WebSockets, are proxied to 127.0.0.1:<port> (web_server); 0 disables
   pages:                           # optional static responses, checked before the proxy
     - path: /hello
       content: hello
@@ -27,7 +27,7 @@ Own implementation, written from the public [cloudflared](https://github.com/clo
 - Edge discovery uses `region1.v2.argotunnel.com` / `region2.v2.argotunnel.com` directly instead of cloudflared's SRV lookup. The token's endpoint field is ignored.
 - IPv6-only works in principle (set `network: enable_ipv6: true`; the IPv6 address is sent as the local IP) but is untested on a device (both edge hostnames do have AAAA records).
 - One edge connection (dashboard shows Degraded). Config check is simple: some ingress rule must name `hostname`.
-- Proxy: GET/HEAD only (request bodies dropped), no WebSocket upgrade. Chunked responses and SSE (`/events`) are handled.
+- Proxy: GET/HEAD only (request bodies dropped) and WebSockets, which are passed through unchanged as in cloudflared. Chunked responses and SSE (`/events`) are handled.
 - Needs nghttp2 (`espressif/nghttp`) and IDF `json` components, fetched at build.
 
 ## Verified
