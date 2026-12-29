@@ -1,0 +1,4 @@
+#pragma once
+#include <ctime>
+#include <cstdint>
+inline int64_t esp_timer_get_time() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000ll + t.tv_nsec / 1000; }
